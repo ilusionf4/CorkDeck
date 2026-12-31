@@ -1,0 +1,99 @@
+name: CorkDeck thread test
+'on':
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y bison flex build-essential python3 pkg-config curl git xz-utils
+      - name: Build patched runtime from v0.6
+        shell: bash
+        run: |
+          cat > alert.patch <<'PATCH'
+          --- a/dlls/ntdll/unix/sync.c
+          +++ b/dlls/ntdll/unix/sync.c
+          @@ -3756,6 +3756,31 @@
+           
+                   while (!InterlockedExchange( futex, 0 ))
+                   {
+          +#if defined(__SWITCH__) && defined(__aarch64__)
+          +            /* A thread waiting for a lock can itself be the target of
+          +             * SuspendThread. Poll only this alert wait, not server locks.
+          +             * Recheck the original deadline after every internal slice. */
+          +            if (is_arm64ec())
+          +            {
+          +                CHPE_V2_CPU_AREA_INFO *area = NtCurrentTeb()->ChpeV2CpuAreaInfo;
+          +                if (area && area->ContextAmd64 && area->SuspendDoorbell &&
+          +                    !area->InSimulation && !area->InSyscallCallback)
+          +                {
+          +                    if (__atomic_load_n( area->SuspendDoorbell, __ATOMIC_ACQUIRE ) == 1)
+          +                    {
+          +                        horizon_trace( "[ALERT-SUSPEND] entering tid=%u", (unsigned)get_thread_data()->tid );
+          +                        horizon_wait_suspend_arm64ec();
+          +                        horizon_trace( "[ALERT-SUSPEND] resumed tid=%u", (unsigned)get_thread_data()->tid );
+          +                    }
+          +                    if (!timeout || update_timeout( end ) > 1000000)
+          +                    {
+          +                        struct timespec slice = { 0, 100000000 };
+          +                        futex_wait( futex, 0, &slice );
+          +                        continue;
+          +                    }
+          +                }
+          +            }
+          +#endif
+                       if (timeout)
+                       {
+                           LONGLONG timeleft = update_timeout( end );
+          PATCH
+          cat > build.sh <<'SCRIPT'
+          #!/bin/bash
+          set -euo pipefail
+          here=$(cd "$(dirname "$0")" && pwd)
+          src=${1:-"$HOME/corkdeck-06-alert"}
+          image=ghcr.io/autorunhq/switch-dev@sha256:ba1197f4ff6afe334b960535812ef4c412346cbefb15548d9300d9fc2aebaf23
+          for tool in git docker python3 curl make bison flex; do command -v "$tool"; done
+          docker info >/dev/null
+          if [[ ! -d "$src/.git" ]]; then
+            git -c core.autocrlf=false clone --branch v0.6 --depth 1 https://github.com/plv890/CorkDeck.git "$src"
+          fi
+          cd "$src"
+          [[ $(git rev-parse HEAD) == 47f902a33e2496b73c06024e0601be8627bd0060 ]]
+          if git apply --check "$here/alert.patch" 2>/dev/null; then
+            git apply "$here/alert.patch"
+          else
+            git apply --reverse --check "$here/alert.patch"
+          fi
+          export WINE_NX_DEVKIT_IMAGE="$image"
+          docker pull "$image"
+          # Runtime only. No boot installer payload, DLL packaging or SD image.
+          sed -n '/^llvm_version=/,/^export WINE_NX_LLVM_MINGW/p' build.sh > alert-toolchain.sh
+          root=$PWD
+          hw=$root/horizon-wine
+          jobs=${JOBS:-4}
+          step(){ echo "$*"; }
+          source ./alert-toolchain.sh
+          sed '/^# The Windows modules/,$d' horizon-wine/build-amd64-components.sh > horizon-wine/alert-runtime.sh
+          WINE_NX_FEX=1 WINE_NX_DXVK=1 WINE_NX_VKD3D=1 sh horizon-wine/alert-runtime.sh
+          nro=horizon-wine/build-switch-amd64/wine-nx-runtime.nro
+          python3 - "$nro" <<'PY'
+          import sys,pathlib
+          data=pathlib.Path(sys.argv[1]).read_bytes()
+          if data[16:20]!=b'NRO0' or b'[ALERT-SUSPEND]' not in data: sys.exit("Invalid or unpatched NRO")
+          PY
+          mkdir -p "$here/test-build"
+          cp "$nro" "$here/test-build/"
+          (cd "$here/test-build" && sha256sum wine-nx-runtime.nro > SHA256SUMS)
+          SCRIPT
+          bash build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: CorkDeck-06-alert-test
+          path: test-build/
+          if-no-files-found: error
+          retention-days: 7
