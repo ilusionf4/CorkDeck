@@ -18,7 +18,17 @@ jobs:
           cat > alert.patch <<'PATCH'
           --- a/dlls/ntdll/unix/sync.c
           +++ b/dlls/ntdll/unix/sync.c
-          @@ -3756,6 +3756,31 @@
+          @@ -3744,6 +3744,9 @@
+               {
+                   LONG *futex = &entry->futex;
+                   ULONGLONG end;
+          +#if defined(__SWITCH__) && defined(__aarch64__)
+          +        unsigned int slices = 0;
+          +#endif
+                   int ret;
+           
+                   if (timeout)
+          @@ -3756,6 +3759,34 @@
            
                    while (!InterlockedExchange( futex, 0 ))
                    {
@@ -41,7 +51,10 @@ jobs:
           +                    if (!timeout || update_timeout( end ) > 1000000)
           +                    {
           +                        struct timespec slice = { 0, 100000000 };
-          +                        futex_wait( futex, 0, &slice );
+          +                        ret = futex_wait( futex, 0, &slice );
+          +                        if (ret == -1 && errno == ETIMEDOUT && !timeout &&
+          +                            get_thread_data()->tid == 4 && ++slices % 20 == 0)
+          +                            horizon_trace( "[ALERT-LONG] tid=4 slices=%u", slices );
           +                        continue;
           +                    }
           +                }
@@ -50,6 +63,31 @@ jobs:
                        if (timeout)
                        {
                            LONGLONG timeleft = update_timeout( end );
+          --- a/horizon-wine/source/runtime.c
+          +++ b/horizon-wine/source/runtime.c
+          @@ -2356,7 +2356,7 @@
+           static size_t runtime_fex_environment( const char *target, char *buffer, size_t size )
+           {
+               struct launcher_kv kv = {{0}, 0};
+          -    char path[768], configured[64];
+          +    char path[768], configured[64], test_tso[16];
+               size_t used = 0;
+               const char *tso = "0", *multiblock = "1", *maxinst = "1000";
+               int i;
+          @@ -2390,6 +2390,13 @@
+           
+                   if (launcher_kv_get( &kv, option->name, configured, sizeof(configured) ) &&
+                       nx_fex_option_choice( option, configured ) >= 0) value = configured;
+          +        if (option->id == NX_FEX_TSO && target[1] != ':' &&
+          +            launcher_sibling_path( target, ".tso.txt", path, sizeof(path) ) &&
+          +            read_first_line( path, test_tso, sizeof(test_tso) ) && !strcmp( test_tso, "1" ))
+          +        {
+          +            value = "1";
+          +            log_line( "[TSO-TEST] per-program TSO enabled" );
+          +        }
+                   if (option->id == NX_FEX_DISABLE_L2)
+                   {
+                       char experiment[16];
           PATCH
           cat > build.sh <<'SCRIPT'
           #!/bin/bash
@@ -84,7 +122,7 @@ jobs:
           python3 - "$nro" <<'PY'
           import sys,pathlib
           data=pathlib.Path(sys.argv[1]).read_bytes()
-          if data[16:20]!=b'NRO0' or b'[ALERT-SUSPEND]' not in data: sys.exit("Invalid or unpatched NRO")
+          if data[16:20]!=b'NRO0' or not all(marker in data for marker in [b'[ALERT-SUSPEND]',b'[ALERT-LONG]',b'[TSO-TEST]']): sys.exit("Invalid or unpatched NRO")
           PY
           mkdir -p "$here/test-build"
           cp "$nro" "$here/test-build/"
@@ -93,7 +131,7 @@ jobs:
           bash build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: CorkDeck-06-alert-test
+          name: CorkDeck-06-thread-v2
           path: test-build/
           if-no-files-found: error
           retention-days: 7
