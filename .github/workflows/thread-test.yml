@@ -78,7 +78,7 @@ jobs:
           jobs=${JOBS:-4}
           step(){ echo "$*"; }
           source ./alert-toolchain.sh
-          sed '/^# The Windows modules/,$d' horizon-wine/build-amd64-components.sh > horizon-wine/alert-runtime.sh
+          sed -e '/^# The Windows modules/,$d' -e 's|^docker run --rm |docker run --rm -e GIT_CONFIG_COUNT=1 -e GIT_CONFIG_KEY_0=safe.directory -e GIT_CONFIG_VALUE_0=/work/horizon-wine/vendor/box64 |' horizon-wine/build-amd64-components.sh > horizon-wine/alert-runtime.sh
           WINE_NX_FEX=1 WINE_NX_DXVK=1 WINE_NX_VKD3D=1 sh horizon-wine/alert-runtime.sh
           nro=horizon-wine/build-switch-amd64/wine-nx-runtime.nro
           python3 - "$nro" <<'PY'
