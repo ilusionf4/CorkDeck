@@ -16,6 +16,81 @@ jobs:
         shell: bash
         run: |
           cat > alert.patch <<'PATCH'
+          --- a/dlls/ntdll/unix/horizon.c
+          +++ b/dlls/ntdll/unix/horizon.c
+          @@ -3482,6 +3482,7 @@
+           /* Each client connection is served by its own pthread. */
+           static __thread struct horizon_server_connection *horizon_server_current;
+           int horizon_fast_sync_enabled;
+          +unsigned int horizon_v4_skips, horizon_v4_long_waits;
+           static struct horizon_zombie_list horizon_server_zombies = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 };
+           struct horizon_lifecycle_counters horizon_lifecycle;
+           static unsigned int horizon_process_winstation;
+          @@ -5690,6 +5691,14 @@
+               struct horizon_object_name canonical = *name;
+               struct horizon_server_handle_entry *entry;
+           
+          +    /* An unnamed object cannot match any existing name. Avoid traversing
+          +     * the process handle list under the server lock. Keep allocation, handle
+          +     * lifetime, status codes and wakeups on the original path. */
+          +    if (!name->name_len)
+          +    {
+          +        __atomic_add_fetch( &horizon_v4_skips, 1, __ATOMIC_RELAXED );
+          +        return NULL;
+          +    }
+               canonical.rootdir = horizon_server_name_root_locked( name->rootdir );
+               for (entry = horizon_server_handles; entry; entry = entry->next)
+                   if (horizon_server_name_matches( entry->object, 0, &canonical )) return entry->object;
+          @@ -5703,6 +5712,14 @@
+               struct horizon_object_name canonical = *name;
+               struct horizon_server_handle_entry *entry;
+           
+          +    /* An unnamed object cannot match any existing name. Avoid traversing
+          +     * the process handle list under the server lock. Keep allocation, handle
+          +     * lifetime, status codes and wakeups on the original path. */
+          +    if (!name->name_len)
+          +    {
+          +        __atomic_add_fetch( &horizon_v4_skips, 1, __ATOMIC_RELAXED );
+          +        return NULL;
+          +    }
+               canonical.rootdir = horizon_server_name_root_locked( name->rootdir );
+               for (entry = horizon_server_handles; entry; entry = entry->next)
+                   if (horizon_server_name_matches( entry->object, type, &canonical )) return entry->object;
+          --- a/horizon-wine/source/runtime.c
+          +++ b/horizon-wine/source/runtime.c
+          @@ -1937,6 +1937,9 @@
+                    * apart they say whether a run is reading a lot or reading the same
+                    * bytes again, which the request counts alone cannot. cache_mb is what
+                    * the cache holds, which follows the heap the game leaves free. */
+          +        log_line( "[V4-STATS] skipped_name_scans=%u main_wait_2s_intervals=%u",
+          +                  __atomic_load_n( &horizon_v4_skips, __ATOMIC_RELAXED ),
+          +                  __atomic_load_n( &horizon_v4_long_waits, __ATOMIC_RELAXED ) );
+                   log_line( "[PROGRESS] %llus reads=%u read_ms=%llu read_mb=%llu sd_reads=%u sd_ms=%llu sd_mb=%llu "
+                             "sd_writes=%u sd_write_ms=%llu writes_held=%u sd_stats=%u stat_hits=%u flushes=%u/%u/%u/%u/%u "
+                             "cache_hits=%u cache_mb=%u syscalls=%u "
+          @@ -2356,7 +2359,7 @@
+           static size_t runtime_fex_environment( const char *target, char *buffer, size_t size )
+           {
+               struct launcher_kv kv = {{0}, 0};
+          -    char path[768], configured[64];
+          +    char path[768], configured[64], test_tso[16];
+               size_t used = 0;
+               const char *tso = "0", *multiblock = "1", *maxinst = "1000";
+               int i;
+          @@ -2390,6 +2393,13 @@
+           
+                   if (launcher_kv_get( &kv, option->name, configured, sizeof(configured) ) &&
+                       nx_fex_option_choice( option, configured ) >= 0) value = configured;
+          +        if (option->id == NX_FEX_TSO && target[1] != ':' &&
+          +            launcher_sibling_path( target, ".tso.txt", path, sizeof(path) ) &&
+          +            read_first_line( path, test_tso, sizeof(test_tso) ) && !strcmp( test_tso, "1" ))
+          +        {
+          +            value = "1";
+          +            log_line( "[TSO-TEST] per-program TSO enabled" );
+          +        }
+                   if (option->id == NX_FEX_DISABLE_L2)
+                   {
+                       char experiment[16];
           --- a/dlls/ntdll/unix/sync.c
           +++ b/dlls/ntdll/unix/sync.c
           @@ -3744,6 +3744,9 @@
@@ -28,7 +103,7 @@ jobs:
                    int ret;
            
                    if (timeout)
-          @@ -3756,6 +3759,34 @@
+          @@ -3756,6 +3759,37 @@
            
                    while (!InterlockedExchange( futex, 0 ))
                    {
@@ -54,7 +129,10 @@ jobs:
           +                        ret = futex_wait( futex, 0, &slice );
           +                        if (ret == -1 && errno == ETIMEDOUT && !timeout &&
           +                            get_thread_data()->tid == 4 && ++slices % 20 == 0)
+          +                        {
+          +                            __atomic_add_fetch( &horizon_v4_long_waits, 1, __ATOMIC_RELAXED );
           +                            horizon_trace( "[ALERT-LONG] tid=4 slices=%u", slices );
+          +                        }
           +                        continue;
           +                    }
           +                }
@@ -63,177 +141,16 @@ jobs:
                        if (timeout)
                        {
                            LONGLONG timeleft = update_timeout( end );
-          --- a/horizon-wine/source/runtime.c
-          +++ b/horizon-wine/source/runtime.c
-          @@ -2356,7 +2356,7 @@
-           static size_t runtime_fex_environment( const char *target, char *buffer, size_t size )
-           {
-               struct launcher_kv kv = {{0}, 0};
-          -    char path[768], configured[64];
-          +    char path[768], configured[64], test_tso[16];
-               size_t used = 0;
-               const char *tso = "0", *multiblock = "1", *maxinst = "1000";
-               int i;
-          @@ -2390,6 +2390,13 @@
-           
-                   if (launcher_kv_get( &kv, option->name, configured, sizeof(configured) ) &&
-                       nx_fex_option_choice( option, configured ) >= 0) value = configured;
-          +        if (option->id == NX_FEX_TSO && target[1] != ':' &&
-          +            launcher_sibling_path( target, ".tso.txt", path, sizeof(path) ) &&
-          +            read_first_line( path, test_tso, sizeof(test_tso) ) && !strcmp( test_tso, "1" ))
-          +        {
-          +            value = "1";
-          +            log_line( "[TSO-TEST] per-program TSO enabled" );
-          +        }
-                   if (option->id == NX_FEX_DISABLE_L2)
-                   {
-                       char experiment[16];
-          --- a/dlls/ntdll/unix/horizon.c
-          +++ b/dlls/ntdll/unix/horizon.c
-          @@ -3482,6 +3482,7 @@
-           /* Each client connection is served by its own pthread. */
-           static __thread struct horizon_server_connection *horizon_server_current;
-           int horizon_fast_sync_enabled;
-          +int horizon_local_sems;
-           static struct horizon_zombie_list horizon_server_zombies = { PTHREAD_MUTEX_INITIALIZER, NULL, 0, 0 };
-           struct horizon_lifecycle_counters horizon_lifecycle;
-           static unsigned int horizon_process_winstation;
-          @@ -4988,7 +4989,7 @@
-               return 0;
-           }
-           
-          -static unsigned int horizon_server_close_object_handle( unsigned int handle )
-          +static unsigned int horizon_close_filtered( unsigned int handle, int *local )
-           {
-               struct horizon_server_handle_entry *entry;
-               struct horizon_server_object *object;
-          @@ -5000,6 +5001,16 @@
-               if ((entry = horizon_server_find_handle_locked( handle )))
-               {
-                   object = entry->object;
-          +        /* Test and remove under the same lock. Fall back without side effects. */
-          +        if (local)
-          +        {
-          +            if (!object || object->type != HORIZON_SERVER_OBJECT_SEMAPHORE || object->name_len)
-          +            {
-          +                pthread_mutex_unlock( &horizon_server_objects_mutex );
-          +                return HORIZON_STATUS_INVALID_HANDLE;
-          +            }
-          +            *local = 1;
-          +        }
-                   horizon_server_unlink_handle_locked( entry );
-                   if (object) horizon_sync_notify_object_locked( object, 0 );
-                   /* What waits on a socket that is closed ends, as wineserver ends it. */
-          @@ -5047,6 +5058,11 @@
-               }
-               pthread_mutex_unlock( &horizon_server_objects_mutex );
-               return HORIZON_STATUS_INVALID_HANDLE;
-          +}
-          +
-          +static unsigned int horizon_server_close_object_handle( unsigned int handle )
-          +{
-          +    return horizon_close_filtered( handle, NULL );
-           }
-           
-           /* Generic mapping and implied rights from server/process.c. */
-          @@ -15382,7 +15398,7 @@
-                   }
-                   pthread_mutex_unlock( &horizon_server_objects_mutex );
-               }
-          -    return horizon_server_write_reply( connection->reply_fd, &reply, sizeof(reply), NULL, 0 );
-          +    return horizon_server_sync_reply( connection, &reply, sizeof(reply), NULL, 0 );
-           }
-           
-           static int horizon_server_handle_release_semaphore( struct horizon_server_connection *connection,
-          @@ -16267,6 +16283,39 @@
-               int (*handler)( struct horizon_server_connection *, const unsigned char * ) = NULL;
-               int status;
-           
-          +    /* Keep Standard wait and notification paths. Only short-lived anonymous
-          +     * semaphore operations reuse the server's existing handlers in-process. */
-          +    if (horizon_local_sems && tid && !horizon_fast_sync_enabled && !horizon_server_current &&
-          +        !request->reply_size && request->request_size == data_size)
-          +    {
-          +        static unsigned int seen_create, seen_close;
-          +        if (request->req == HORIZON_REQ_CREATE_SEMAPHORE)
-          +        {
-          +            struct horizon_object_name name;
-          +            if (horizon_server_parse_object_attributes( data, data_size, &name ) ||
-          +                name.name_len || name.rootdir) return 0;
-          +            connection.direct_reply = reply;
-          +            if (horizon_server_handle_create_semaphore( &connection, message, data, data_size ))
-          +                ((struct horizon_server_reply_header *)reply)->error = HORIZON_STATUS_UNSUCCESSFUL;
-          +            if (!__atomic_load_n(&seen_create, __ATOMIC_RELAXED) &&
-          +                !__atomic_exchange_n(&seen_create, 1, __ATOMIC_RELAXED))
-          +                horizon_trace( "[SEM-V3] first local create" );
-          +            return 1;
-          +        }
-          +        if (request->req == HORIZON_REQ_CLOSE_HANDLE && !data_size)
-          +        {
-          +            const struct horizon_close_handle_request *close_req = message;
-          +            int local = 0;
-          +            unsigned int result = horizon_close_filtered( close_req->handle, &local );
-          +            if (!local) return 0;
-          +            memset( reply, 0, HORIZON_SERVER_FIXED_MESSAGE_SIZE );
-          +            ((struct horizon_server_reply_header *)reply)->error = result;
-          +            if (!__atomic_load_n(&seen_close, __ATOMIC_RELAXED) &&
-          +                !__atomic_exchange_n(&seen_close, 1, __ATOMIC_RELAXED))
-          +                horizon_trace( "[SEM-V3] first local close" );
-          +            return 1;
-          +        }
-          +    }
-               if (!horizon_fast_sync_enabled || !tid) return 0;
-               if (request->request_size != data_size || (request->reply_size && !reply_data)) return 0;
-               switch (request->req)
-          --- a/dlls/ntdll/unix/server.c
-          +++ b/dlls/ntdll/unix/server.c
-          @@ -371,13 +371,19 @@
-               union { unsigned long long align; unsigned char bytes[1024]; } data;
-               unsigned int size = 0;
-           
-          -    if (!horizon_fast_sync_enabled) return 0;
-          +    if (!horizon_fast_sync_enabled && (!horizon_local_sems ||
-          +        (req->u.req.request_header.req != REQ_create_semaphore &&
-          +         req->u.req.request_header.req != REQ_close_handle))) return 0;
-               if (&wine_nx_quit_requested && wine_nx_quit_requested && &wine_nx_quit_point) wine_nx_quit_point();
-               switch (req->u.req.request_header.req)
-               {
-               case REQ_select:
-                   if (req->u.req.request_header.request_size != sizeof(union apc_result) + req->u.req.select_request.size)
-                       return 0;
-          +        break;
-          +    case REQ_create_semaphore:
-          +    case REQ_close_handle:
-          +        if (!horizon_local_sems || horizon_fast_sync_enabled) return 0;
-                   break;
-               case REQ_event_op:
-               case REQ_query_event:
           --- a/dlls/ntdll/unix/horizon_private.h
           +++ b/dlls/ntdll/unix/horizon_private.h
           @@ -57,6 +57,7 @@
            extern void horizon_server_send_fd( int fd );
            extern int horizon_server_receive_fd( unsigned int *handle );
            extern int horizon_fast_sync_enabled;
-          +extern int horizon_local_sems;
+          +extern unsigned int horizon_v4_skips, horizon_v4_long_waits;
            extern int horizon_server_profile_enabled;
            extern int horizon_server_sync_call( unsigned int tid, const void *request, const void *data,
                                                 unsigned int data_size, void *reply, void *reply_data );
-          --- a/horizon-wine/source/runtime.c
-          +++ b/horizon-wine/source/runtime.c
-          @@ -5699,6 +5699,13 @@
-               log_line( "wine-nx-runtime: generic Wine ntdll PE loader path" );
-               log_line( "[BUILD] %s", WINE_NX_RUNTIME_BUILD );
-               log_line( "[SYNC] %s", horizon_fast_sync_enabled ? "Horizon queued waits" : "Standard" );
-          +    {
-          +        char file[768], value[16];
-          +        horizon_local_sems = !horizon_fast_sync_enabled && target[1] != ':' &&
-          +            launcher_sibling_path( target, ".sem.txt", file, sizeof(file) ) &&
-          +            read_first_line( file, value, sizeof(value) ) && !strcmp( value, "1" );
-          +        log_line( "[SEM-V3] local anonymous semaphores=%d", horizon_local_sems );
-          +    }
-               wine_nx_thread_configure_cores( runtime_four_cores );
-               wine_nx_thread_configure_policy( (int)runtime_setting_number( APP_SET_WORKER_POLICY, 4 ) );
-               {
           PATCH
           cat > build.sh <<'SCRIPT'
           #!/bin/bash
@@ -268,7 +185,7 @@ jobs:
           python3 - "$nro" <<'PY'
           import sys,pathlib
           data=pathlib.Path(sys.argv[1]).read_bytes()
-          if data[16:20]!=b'NRO0' or not all(marker in data for marker in [b'[ALERT-SUSPEND]',b'[ALERT-LONG]',b'[TSO-TEST]',b'[SEM-V3] first local create',b'[SEM-V3] first local close']): sys.exit("Invalid or unpatched NRO")
+          if data[16:20]!=b'NRO0' or not all(marker in data for marker in [b'[ALERT-SUSPEND]',b'[ALERT-LONG]',b'[TSO-TEST]',b'[V4-STATS]']): sys.exit("Invalid or unpatched NRO")
           PY
           mkdir -p "$here/test-build"
           cp "$nro" "$here/test-build/"
@@ -277,7 +194,7 @@ jobs:
           bash build.sh
       - uses: actions/upload-artifact@v4
         with:
-          name: CorkDeck-06-thread-v3
+          name: CorkDeck-06-thread-v4
           path: test-build/
           if-no-files-found: error
           retention-days: 7
